@@ -123,3 +123,17 @@ def test_from_registers_knows_the_real_map():
     assert store.is_known(RegisterBank.INPUT, known_addr)
     # 9000 is well outside the documented register space.
     assert store.observe(RegisterBank.INPUT, 9000, 1) is not None
+
+
+def test_load_prunes_newly_mapped_registers():
+    old_store = DiscoveryStore(known={RegisterBank.INPUT: [0], RegisterBank.HOLD: [21]})
+    old_store.observe(RegisterBank.HOLD, 125, 3)
+    old_store.observe(RegisterBank.HOLD, 999, 42)
+    snapshot = old_store.to_dict()
+
+    # Upgraded store now knows HOLD 125, but not HOLD 999.
+    new_store = DiscoveryStore(known={RegisterBank.INPUT: [0], RegisterBank.HOLD: [21, 125]})
+    new_store.load(snapshot)
+    assert new_store.count() == 1
+    assert (RegisterBank.HOLD, 125) not in new_store.unknown
+    assert (RegisterBank.HOLD, 999) in new_store.unknown

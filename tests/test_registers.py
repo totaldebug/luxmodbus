@@ -683,3 +683,98 @@ def test_battery_voltage_class_scaling():
     grid_v = find_hold("grid_volt_conn_low")
     assert grid_v is not None
     assert is_battery_voltage_register(grid_v) is False
+
+
+def test_mapped_hold_addresses_includes_firmware_and_clock():
+    mapped = mapped_hold_addresses()
+    assert {7, 8, 9, 10, 12, 13, 14}.issubset(mapped)
+    assert {90, 91, 119, 120, 125, 149, 150, 151, 152, 157, 161, 177, 178, 179}.issubset(mapped)
+
+
+def test_encode_inverter_time_round_trip():
+    from datetime import datetime
+
+    from luxmodbus import decode_inverter_time, encode_inverter_time
+
+    dt = datetime(2026, 12, 7, 21, 45, 12)
+    encoded = encode_inverter_time(dt)
+    assert set(encoded) == {12, 13, 14}
+    assert decode_inverter_time(encoded) == dt
+    with pytest.raises(ValueError):
+        encode_inverter_time(datetime(1999, 1, 1, 0, 0, 0))
+
+
+def test_decode_battery_status():
+    from luxmodbus import decode_battery_status
+
+    assert decode_battery_status(0) == "Charge Forbidden, Discharge Forbidden"
+    assert decode_battery_status(2) == "Charge Forbidden, Discharge Allowed"
+    assert decode_battery_status(3) == "Charge Allowed, Discharge Allowed"
+    assert decode_battery_status(17) == "Charge Allowed, Discharge Forbidden (Force Charge Request)"
+
+
+def test_model_aware_bms_limit_scaling():
+    raw = {81: 1000, 82: 1465}
+    # Default / deci-amp family (EAAB): 0.1 A
+    assert decode_inputs(raw)["bms_limit_charge"] == 100.0
+    assert decode_inputs(raw, model_code="EAAB")["bms_limit_discharge"] == 146.5
+    # Legacy centi-amp family (AAAA): 0.01 A
+    legacy = decode_inputs(raw, model_code="AAAA")
+    assert legacy["bms_limit_charge"] == 10.0
+    assert legacy["bms_limit_discharge"] == 14.65
+
+
+def test_new_hold_registers_and_bounds():
+    from luxmodbus import (
+        BUTTON_REGISTERS,
+        FLAG_REGISTERS,
+        SELECT_REGISTERS,
+        decode_select,
+        encode_byte_value,
+        encode_value,
+        set_select,
+    )
+
+    # HOLD 125 enabled by default, 0..100 %
+    off_grid = find_hold("off_grid_discharge_cutoff_soc")
+    assert off_grid is not None and off_grid.address == 125 and off_grid.enabled_default is True
+    assert decode_value(off_grid, {125: 3}) == 3
+
+    # HOLD 119 signed 0.1 W
+    ct = find_hold("ct_clamp_offset")
+    assert ct is not None and ct.address == 119
+    assert decode_value(ct, {119: 0xFFF6}) == -1.0  # -10 * 0.1
+    assert encode_value(ct, -1.0) == 0xFFF6
+
+    # HOLD 227-228 allow 0 (disabled/unset)
+    assert encode_value(find_hold("bat_stop_charge_soc"), 0) == 0
+    assert encode_value(find_hold("bat_stop_charge_voltage"), 0.0) == 0
+
+    # HOLD 198 max 255 A, HOLD 103 max 255 %, HOLD 105 max 100 %
+    assert find_hold("max_gen_charge_battery_current").value_max == 255
+    assert find_hold("feed_in_grid_power_rate").value_max == 255
+    assert find_hold("discharge_cutoff_soc").value_max == 100
+
+    # HOLD 178 fan1/fan2 byte-packed 0.5 %
+    fan1 = find_hold("fan1_max_speed")
+    fan2 = find_hold("fan2_max_speed")
+    assert decode_value(fan1, {178: (100 << 8) | 160}) == 80.0
+    assert decode_value(fan2, {178: (100 << 8) | 160}) == 50.0
+    assert encode_byte_value(0x64A0, fan1, 90.0) == (0x64 << 8) | 180
+    assert encode_byte_value(0x64A0, fan2, 75.0) == (150 << 8) | 0xA0
+
+    # HOLD 179 bit 7 peak shaving switch
+    fn2 = next(f for f in FLAG_REGISTERS if f.address == 179)
+    assert any(flag.key == "grid_peak_shaving_enable" and flag.bit == 7 for flag in fn2.flags)
+
+    # HOLD 120 discharge control & gen charge type selects
+    dc = next(s for s in SELECT_REGISTERS if s.key == "discharge_control_type")
+    gc = next(s for s in SELECT_REGISTERS if s.key == "gen_charge_type")
+    assert decode_select(0b1001_0000, dc) == "SOC"
+    assert decode_select(0b1001_0000, gc) == "SOC"
+    assert set_select(0b0000_0010, dc, "SOC") == 0b0001_0010
+    assert set_select(0b0000_0010, gc, "SOC") == 0b1000_0010
+
+    # Reboot button disabled by default for safety
+    reboot = next(b for b in BUTTON_REGISTERS if b.key == "reboot_inverter")
+    assert reboot.enabled_default is False

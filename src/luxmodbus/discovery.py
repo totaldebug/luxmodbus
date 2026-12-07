@@ -191,8 +191,10 @@ class DiscoveryStore:
         return {"records": [record.to_dict() for record in self._records.values()]}
 
     def load(self, data: Mapping[str, Any]) -> None:
-        """Restore records from a :meth:`to_dict` snapshot, replacing current state."""
+        """Restore records from a :meth:`to_dict` snapshot, pruning any now-known addresses."""
         self._records = {}
         for item in data.get("records", []):
             record = UnknownRegister.from_dict(item)
+            if self.is_known(record.bank, record.address):
+                continue
             self._records[(record.bank, record.address)] = record
