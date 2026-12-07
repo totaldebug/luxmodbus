@@ -33,6 +33,7 @@ from enum import IntEnum
 
 __all__ = [
     "HEADER_LEN",
+    "MODBUS_EXCEPTION_MESSAGES",
     "PREFIX",
     "RESERVED_BYTE",
     "SERIAL_LEN",
@@ -61,6 +62,19 @@ _DEVICE_ERROR_FLAG = 0x80
 # A multi-write's byte-count is a single byte (2 * register count), so at most
 # 127 registers (254 bytes) can be written in one frame.
 _MAX_MULTI_WRITE = 127
+
+# Standard Modbus exception codes returned when device_function has bit 7 (0x80) set.
+MODBUS_EXCEPTION_MESSAGES: dict[int, str] = {
+    1: "illegal function - the inverter does not support this operation",
+    2: "illegal data address - this register is not writable on this model",
+    3: "illegal data value - the inverter rejected this value",
+    4: "device failure - the inverter reported an internal error",
+    5: "acknowledge - the inverter accepted the request but is still processing it",
+    6: "device busy - the inverter is busy, try again later",
+    8: "memory parity error",
+    10: "gateway path unavailable",
+    11: "gateway target device failed to respond",
+}
 
 
 class TcpFunction(IntEnum):
@@ -135,10 +149,13 @@ def _u16(buf: bytes, offset: int) -> int:
 def _has_length_byte(protocol: int, device_function: int) -> bool:
     """Whether the value field is preceded by a single length byte on the wire.
 
-    True for read responses (protocol 2/5). Writes carry no such byte: a single
-    write has two raw value bytes and a multiple write has its own register-count
-    and byte-count fields (handled in :meth:`DataFrame.decode`).
+    True for read responses (protocol 2/5). Writes and Modbus error responses
+    (high bit 0x80 set) carry no length byte: a single write has two raw value
+    bytes, a multiple write has its own register-count and byte-count fields,
+    and an exception carries a single exception code byte.
     """
+    if device_function & _DEVICE_ERROR_FLAG:
+        return False
     return protocol in (2, 5) and device_function not in (
         DeviceFunction.WRITE_SINGLE,
         DeviceFunction.WRITE_MULTI,
@@ -165,6 +182,31 @@ class DataFrame:
         """Validate the inverter serial length."""
         if len(self.inverter_serial) != SERIAL_LEN:
             raise ValueError(f"inverter_serial must be {SERIAL_LEN} bytes, got {len(self.inverter_serial)}")
+
+    @property
+    def is_error(self) -> bool:
+        """Whether the device_function has the Modbus exception flag (0x80) set."""
+        return bool(self.device_function & _DEVICE_ERROR_FLAG)
+
+    @property
+    def base_function(self) -> int:
+        """The underlying Modbus function code with the error bit (0x80) cleared."""
+        return self.device_function & ~_DEVICE_ERROR_FLAG
+
+    @property
+    def exception_code(self) -> int | None:
+        """Return the Modbus exception code byte for error frames, else None."""
+        if not self.is_error or not self.value:
+            return None
+        return self.value[0]
+
+    @property
+    def exception_message(self) -> str | None:
+        """Return a human-readable Modbus exception description for error frames, else None."""
+        code = self.exception_code
+        if code is None:
+            return None
+        return MODBUS_EXCEPTION_MESSAGES.get(code, f"unknown exception code {code}")
 
     @classmethod
     def read_input(cls, inverter_serial: bytes, register: int, count: int = 1, *, action: int = 0) -> DataFrame:
@@ -253,6 +295,17 @@ class DataFrame:
                 inverter_serial=inverter_serial,
                 register=register,
                 value=value,
+            )
+        if device_function & _DEVICE_ERROR_FLAG:
+            if len(data) < 15:
+                raise TruncatedFrameError(f"error data frame too short: {len(data)} bytes")
+            return cls(
+                action=action,
+                device_function=device_function,
+                inverter_serial=inverter_serial,
+                register=register,
+                value=data[14:15],
+                has_length_byte=False,
             )
         has_length = _has_length_byte(protocol, device_function)
         if has_length:

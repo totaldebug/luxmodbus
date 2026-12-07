@@ -12,9 +12,7 @@ DONGLE = b"BA12345678"
 
 def a_frame(register: int) -> bytes:
     """Build a small encoded frame for use as stream test data."""
-    data = (
-        struct.pack("<BB", 0, DeviceFunction.WRITE_SINGLE) + INVERTER + struct.pack("<HH", register, 0)
-    )
+    data = struct.pack("<BB", 0, DeviceFunction.WRITE_SINGLE) + INVERTER + struct.pack("<HH", register, 0)
     return Frame(tcp_function=TcpFunction.TRANSLATED_DATA, dongle_serial=DONGLE, data=data).encode()
 
 

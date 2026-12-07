@@ -26,16 +26,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 
 __all__ = [
+    "BATTERY_VOLTAGE_CLASSES",
+    "BUTTON_REGISTERS",
+    "FAULT_CODES",
     "FLAG_REGISTERS",
     "HOLD_REGISTERS",
     "INPUT_REGISTERS",
     "MODEL_NAMES",
+    "REFERENCE_BATTERY_VOLTAGE_CLASS",
+    "SCHEDULE_7DAY_HOLD_END",
+    "SCHEDULE_7DAY_HOLD_START",
+    "SCHEDULE_7DAY_TIME_REGISTERS",
     "SELECT_REGISTERS",
     "STATUS_CODES",
     "TIME_REGISTERS",
+    "WARNING_CODES",
+    "ButtonRegister",
     "ByteSelect",
     "FlagDef",
     "FlagRegister",
@@ -45,22 +55,29 @@ __all__ = [
     "SelectRegister",
     "TimeRegister",
     "ValueType",
+    "decode_fault_codes",
     "decode_firmware_version",
     "decode_flags",
     "decode_holds",
     "decode_inputs",
+    "decode_inverter_time",
     "decode_model",
     "decode_model_code",
     "decode_select",
     "decode_status",
     "decode_time",
     "decode_value",
+    "decode_warning_codes",
+    "encode_button_press",
     "encode_time",
     "encode_value",
     "find_hold",
     "find_input",
+    "is_battery_voltage_register",
+    "is_hold_data_sane",
     "mapped_hold_addresses",
     "mapped_input_addresses",
+    "scale_battery_voltage_bounds",
     "set_flag",
     "set_select",
 ]
@@ -219,6 +236,19 @@ class SelectRegister:
     enabled_default: bool = True
 
 
+@dataclass(frozen=True)
+class ButtonRegister:
+    """A momentary action triggered by writing a hold register or setting a bit."""
+
+    key: str
+    address: int
+    name: str
+    bit: int | None = None
+    write_value: int = 0
+    needs_current: bool = True
+    enabled_default: bool = True
+
+
 # --- Decoding ----------------------------------------------------------------
 
 
@@ -274,12 +304,19 @@ def decode_value(defn: RegisterDef, raw: Mapping[int, int]) -> float | int | str
     return round(base * defn.scale, 3)
 
 
-def encode_value(defn: RegisterDef, value: float) -> int:
+def encode_value(
+    defn: RegisterDef,
+    value: float,
+    *,
+    value_min: float | None = None,
+    value_max: float | None = None,
+) -> int:
     """Encode a scaled value into a raw register word for writing.
 
     The inverse of :func:`decode_value` for plain numeric registers: it enforces
-    the declared ``value_min`` / ``value_max`` bounds (in scaled units) and then
-    divides out ``scale`` to recover the raw word. The result is a 0–65535 word
+    the declared ``value_min`` / ``value_max`` bounds (or caller-supplied
+    overrides, e.g. scaled for 12V/24V battery systems) and divides out
+    ``scale`` to recover the raw word. The result is a 0–65535 word
     (two's-complement for signed types) ready to hand to
     :meth:`luxmodbus.protocol.DataFrame.write_single`.
 
@@ -291,10 +328,12 @@ def encode_value(defn: RegisterDef, value: float) -> int:
         raise ValueError(f"{defn.key!r} has no plain numeric encoding")
     if defn.type.words != 1:
         raise ValueError(f"{defn.key!r} is a 32-bit register; multi-word writes are not supported")
-    if defn.value_min is not None and value < defn.value_min:
-        raise ValueError(f"{value} below minimum {defn.value_min} for {defn.key!r}")
-    if defn.value_max is not None and value > defn.value_max:
-        raise ValueError(f"{value} above maximum {defn.value_max} for {defn.key!r}")
+    effective_min = defn.value_min if value_min is None else value_min
+    effective_max = defn.value_max if value_max is None else value_max
+    if effective_min is not None and value < effective_min:
+        raise ValueError(f"{value} below minimum {effective_min} for {defn.key!r}")
+    if effective_max is not None and value > effective_max:
+        raise ValueError(f"{value} above maximum {effective_max} for {defn.key!r}")
     raw = round(value / defn.scale)
     if defn.type.signed:
         if not -0x8000 <= raw <= 0x7FFF:
@@ -1028,6 +1067,7 @@ INPUT_REGISTERS: tuple[RegisterDef, ...] = (
         unit=V,
         enabled_default=False,
     ),
+    RegisterDef("bms_bat_status_inv", 95, "BMS Battery Status", RegisterBank.INPUT, enabled_default=False),
     RegisterDef("battery_count", 96, "Battery Count", RegisterBank.INPUT, Measurement.COUNT),
     RegisterDef("battery_capacity", 97, "Battery Capacity", RegisterBank.INPUT, unit="Ah"),
     RegisterDef(
@@ -2683,6 +2723,21 @@ SELECT_REGISTERS: tuple[SelectRegister, ...] = (
         ("Self-Consumption", "Charge-First"),
         mask=1 << 11,
     ),
+    SelectRegister(
+        "ac_charge_type",
+        120,
+        "AC Charge Type",
+        (
+            "Disable",
+            "According to Time",
+            "According to Voltage",
+            "According to SOC",
+            "According to Voltage and Time",
+            "According to SOC and Time",
+        ),
+        mask=0b1110,
+        enabled_default=False,
+    ),
     # Whole-register enums from spec Table 8 (default-off until confirmed per model).
     SelectRegister(
         "output_priority",
@@ -2739,6 +2794,214 @@ def mapped_hold_addresses() -> frozenset[int]:
     """
     scalar = {a for d in HOLD_REGISTERS for a in d.addresses()}
     flags = {f.address for f in FLAG_REGISTERS}
-    times = {t.address for t in TIME_REGISTERS}
+    times = {t.address for t in TIME_REGISTERS} | {t.address for t in SCHEDULE_7DAY_TIME_REGISTERS}
     selects = {s.address for s in SELECT_REGISTERS}
-    return frozenset(scalar | flags | times | selects)
+    buttons = {b.address for b in BUTTON_REGISTERS}
+    return frozenset(scalar | flags | times | selects | buttons)
+
+
+# --- Fault / warning bitmasks, inverter clock, and button actions ------------
+
+FAULT_CODES: dict[int, str] = {
+    0: "Internal communication failure 1",
+    1: "Model fault",
+    8: "Parallel CAN communication failure",
+    9: "The host is missing",
+    10: "Inconsistent rated power",
+    11: "Inconsistent AC or safety settings",
+    12: "UPS short circuit",
+    13: "UPS reverse current",
+    14: "BUS short circuit",
+    15: "Abnormal phase in three-phase system",
+    16: "Relay failure",
+    17: "Internal communication failure 2",
+    18: "Internal communication failure 3",
+    19: "BUS overvoltage",
+    20: "EPS connection fault",
+    21: "PV overvoltage",
+    22: "Overcurrent protection",
+    23: "Neutral fault",
+    24: "PV short circuit",
+    25: "Heatsink temperature out of range",
+    26: "Internal failure",
+    27: "Consistency failure",
+    28: "Inconsistent generator connection",
+    29: "Parallel sync signal loss",
+    31: "Internal communication failure 4",
+}
+
+WARNING_CODES: dict[int, str] = {
+    0: "Battery communication failed",
+    1: "AFCI communication failure",
+    2: "Battery low temperature",
+    3: "Meter communication failed",
+    4: "Battery cannot be charged/discharged",
+    5: "Automated test failed",
+    6: "RSD Active",
+    7: "LCD communication failure",
+    8: "Software version mismatch",
+    9: "Fan is stuck",
+    10: "Grid overload",
+    11: "Number of parallel secondaries exceeds limit",
+    12: "Battery reverse MOS abnormal",
+    13: "Radiator temperature out of range",
+    14: "Multiple primary units set in parallel system",
+    15: "Battery reverse",
+    16: "No grid connection",
+    17: "Grid voltage out of range",
+    18: "Grid frequency out of range",
+    20: "Insulation resistance low",
+    21: "Leakage current too high",
+    22: "DCI exceeded standard",
+    23: "PV short circuit",
+    25: "Battery overvoltage",
+    26: "Battery undervoltage",
+    27: "Battery open circuit",
+    28: "EPS overload",
+    29: "EPS voltage high",
+    30: "Meter reversed",
+    31: "DCV exceeded standard",
+}
+
+
+def decode_fault_codes(mask: int) -> list[str]:
+    """Decode a 32-bit fault bitmask into a list of active fault descriptions."""
+    return [FAULT_CODES.get(bit, f"Unknown fault bit {bit}") for bit in range(32) if mask & (1 << bit)]
+
+
+def decode_warning_codes(mask: int) -> list[str]:
+    """Decode a 32-bit warning bitmask into a list of active warning descriptions."""
+    return [WARNING_CODES.get(bit, f"Unknown warning bit {bit}") for bit in range(32) if mask & (1 << bit)]
+
+
+def decode_inverter_time(raw: Mapping[int, int]) -> datetime | None:
+    """Decode the inverter's wall-clock time from hold registers 12-14, or None if invalid/absent."""
+    ym = raw.get(12)
+    dh = raw.get(13)
+    ms = raw.get(14)
+    if ym is None or dh is None or ms is None:
+        return None
+    try:
+        return datetime(
+            2000 + (ym & 0xFF),
+            (ym >> 8) & 0xFF,
+            dh & 0xFF,
+            (dh >> 8) & 0xFF,
+            ms & 0xFF,
+            (ms >> 8) & 0xFF,
+        )
+    except ValueError:
+        return None
+
+
+BUTTON_REGISTERS: tuple[ButtonRegister, ...] = (
+    ButtonRegister("reboot_inverter", 11, "Reboot Inverter", bit=7, needs_current=True),
+    ButtonRegister("clear_detected_phases", 113, "Clear Detected Phases", write_value=0, needs_current=False),
+    ButtonRegister("clear_parallel_alarm", 114, "Clear Parallel Alarm", write_value=1, needs_current=False),
+    ButtonRegister("reset_g100_lockout", 231, "Reset G100 Lockout", bit=0, needs_current=True),
+)
+
+
+def encode_button_press(current: int, button: ButtonRegister) -> int:
+    """Compute the 16-bit hold register value to write when ``button`` is pressed."""
+    if button.bit is not None:
+        return (current | (1 << button.bit)) & 0xFFFF
+    return button.write_value & 0xFFFF
+
+
+# --- 7-day scheduling time registers (hold 500-723) --------------------------
+
+SCHEDULE_7DAY_HOLD_START = 500
+SCHEDULE_7DAY_HOLD_END = 724
+
+_SCHEDULE_7DAY_MODES: tuple[tuple[str, str, int], ...] = (
+    ("ac_charge", "AC Charge", 500),
+    ("forced_charge", "Forced Charge", 556),
+    ("forced_discharge", "Forced Discharge", 612),
+    ("peak_shaving", "Peak Shaving", 668),
+)
+_SCHEDULE_7DAY_DAYS: tuple[tuple[str, str], ...] = (
+    ("mon", "Mon"),
+    ("tue", "Tue"),
+    ("wed", "Wed"),
+    ("thu", "Thu"),
+    ("fri", "Fri"),
+    ("sat", "Sat"),
+    ("sun", "Sun"),
+)
+
+
+def _build_7day_time_registers() -> tuple[TimeRegister, ...]:
+    """Generate the 112 packed HH:MM schedule edge registers across hold 500-723."""
+    regs: list[TimeRegister] = []
+    for mode_key, mode_name, mode_base in _SCHEDULE_7DAY_MODES:
+        for day_idx, (day_key, day_name) in enumerate(_SCHEDULE_7DAY_DAYS):
+            day_base = mode_base + day_idx * 8
+            for slot in (1, 2):
+                slot_base = day_base + (slot - 1) * 4
+                regs.append(
+                    TimeRegister(
+                        f"{mode_key}_start_{slot}_{day_key}",
+                        slot_base + 2,
+                        f"{mode_name} Start Time {slot} {day_name}",
+                    )
+                )
+                regs.append(
+                    TimeRegister(
+                        f"{mode_key}_end_{slot}_{day_key}",
+                        slot_base + 3,
+                        f"{mode_name} End Time {slot} {day_name}",
+                    )
+                )
+    return tuple(regs)
+
+
+SCHEDULE_7DAY_TIME_REGISTERS: tuple[TimeRegister, ...] = _build_7day_time_registers()
+
+
+# --- Battery voltage class scaling (12V / 24V / 48V) -------------------------
+
+BATTERY_VOLTAGE_CLASSES: tuple[int, ...] = (12, 24, 48)
+REFERENCE_BATTERY_VOLTAGE_CLASS = 48
+
+
+def is_battery_voltage_register(defn: RegisterDef) -> bool:
+    """Return True if ``defn`` is a writable 48V-referenced battery voltage hold register."""
+    if defn.bank is not RegisterBank.HOLD or not defn.writable or defn.measurement is not Measurement.VOLTAGE:
+        return False
+    # Exclude grid/PV/EPS AC voltages (which have bounds >= 80V).
+    if defn.value_max is not None and defn.value_max <= 70.0:
+        return True
+    return False
+
+
+def scale_battery_voltage_bounds(
+    value_min: float | None,
+    value_max: float | None,
+    voltage_class: int,
+) -> tuple[float | None, float | None]:
+    """Scale 48V-referenced battery voltage bounds to ``voltage_class`` (12, 24, or 48)."""
+    if voltage_class == REFERENCE_BATTERY_VOLTAGE_CLASS or voltage_class <= 0:
+        return value_min, value_max
+    factor = voltage_class / REFERENCE_BATTERY_VOLTAGE_CLASS
+    scaled_min = round(value_min * factor, 1) if value_min is not None else None
+    scaled_max = round(value_max * factor, 1) if value_max is not None else None
+    return scaled_min, scaled_max
+
+
+_HOLD_TIME_ADDRESSES: frozenset[int] = frozenset(t.address for t in (*TIME_REGISTERS, *SCHEDULE_7DAY_TIME_REGISTERS))
+
+
+def is_hold_data_sane(raw: Mapping[int, int]) -> bool:
+    """Return True if all packed HH:MM time registers in ``raw`` are within valid bounds.
+
+    Corrupted or shifted dongle frames often produce impossible hours (> 23) or
+    minutes (> 59) in schedule time registers; checking them before caching
+    prevents bad frames from overwriting known-good settings.
+    """
+    for address, value in raw.items():
+        if address in _HOLD_TIME_ADDRESSES:
+            hour, minute = decode_time(value)
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                return False
+    return True

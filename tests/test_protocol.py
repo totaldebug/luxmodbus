@@ -258,6 +258,53 @@ def test_wrong_serial_length_rejected():
         )
 
 
+def test_modbus_exception_frame_decodes():
+    error_df = DataFrame(
+        action=1,
+        device_function=DeviceFunction.WRITE_SINGLE | 0x80,
+        inverter_serial=INVERTER,
+        register=64,
+        value=bytes([3]),
+        has_length_byte=False,
+    )
+    frame = Frame(tcp_function=TcpFunction.TRANSLATED_DATA, dongle_serial=DONGLE, data=error_df.encode())
+    decoded = Frame.decode(frame.encode()).data_frame()
+    assert decoded.is_error is True
+    assert decoded.base_function == DeviceFunction.WRITE_SINGLE
+    assert decoded.exception_code == 3
+    assert decoded.exception_message is not None
+    assert "illegal data value" in decoded.exception_message
+    assert decoded.register == 64
+
+
+def test_modbus_exception_unknown_code():
+    error_df = DataFrame(
+        action=1,
+        device_function=DeviceFunction.READ_HOLD | 0x80,
+        inverter_serial=INVERTER,
+        register=10,
+        value=bytes([99]),
+        has_length_byte=False,
+    )
+    assert error_df.exception_code == 99
+    assert error_df.exception_message == "unknown exception code 99"
+
+
+def test_non_error_frame_exception_properties_none():
+    df = DataFrame.write_single(INVERTER, 64, 50)
+    assert df.is_error is False
+    assert df.base_function == DeviceFunction.WRITE_SINGLE
+    assert df.exception_code is None
+    assert df.exception_message is None
+
+
+def test_truncated_modbus_exception_frame_raises():
+    # Missing the exception code byte (14 bytes instead of >= 15)
+    raw = struct.pack("<BB", 1, DeviceFunction.WRITE_SINGLE | 0x80) + INVERTER + struct.pack("<H", 64)
+    with pytest.raises(TruncatedFrameError):
+        DataFrame.decode(raw, protocol=2)
+
+
 # --- Real captures (two-tier ground-truth) -----------------------------------
 
 FIXTURES = sorted((Path(__file__).parent / "fixtures").glob("*.bin"))
