@@ -598,3 +598,88 @@ def test_decoders_none_when_unpopulated(decoder):
 
 def test_decode_firmware_version_needs_version_words():
     assert decode_firmware_version({7: 0x4145, 8: 0x4241}) is None  # 9/10 absent
+
+
+def test_is_hold_data_sane_valid():
+    from luxmodbus import encode_time, is_hold_data_sane
+
+    assert is_hold_data_sane({}) is True
+    assert is_hold_data_sane({68: encode_time(23, 59), 69: encode_time(0, 0), 64: 100}) is True
+
+
+def test_is_hold_data_sane_rejects_corrupt_time():
+    from luxmodbus import is_hold_data_sane
+
+    # Hour 25 (low byte) is invalid for AC Charge Start Time (register 68).
+    assert is_hold_data_sane({68: 25 | (30 << 8)}) is False
+    # Minute 60 (high byte) is invalid.
+    assert is_hold_data_sane({68: 12 | (60 << 8)}) is False
+    # Non-time registers with arbitrary values do not fail sanity check.
+    assert is_hold_data_sane({64: 0xFFFF}) is True
+
+
+def test_decode_fault_and_warning_codes():
+    from luxmodbus import decode_fault_codes, decode_warning_codes
+
+    assert decode_fault_codes(0) == []
+    assert decode_fault_codes((1 << 12) | (1 << 21)) == ["UPS short circuit", "PV overvoltage"]
+    assert decode_fault_codes(1 << 5) == ["Unknown fault bit 5"]
+
+    assert decode_warning_codes(0) == []
+    assert decode_warning_codes((1 << 0) | (1 << 16)) == ["Battery communication failed", "No grid connection"]
+    assert decode_warning_codes(1 << 19) == ["Unknown warning bit 19"]
+
+
+def test_decode_inverter_time():
+    from datetime import datetime
+
+    from luxmodbus import decode_inverter_time
+
+    # 2026-12-07 18:25:30 -> reg12=(26 | 12<<8), reg13=(7 | 18<<8), reg14=(25 | 30<<8)
+    raw = {12: 26 | (12 << 8), 13: 7 | (18 << 8), 14: 25 | (30 << 8)}
+    assert decode_inverter_time(raw) == datetime(2026, 12, 7, 18, 25, 30)
+    assert decode_inverter_time({}) is None
+    assert decode_inverter_time({12: 0, 13: 0, 14: 0}) is None  # month 0 is invalid
+
+
+def test_button_registers_and_encode():
+    from luxmodbus import BUTTON_REGISTERS, encode_button_press
+
+    reboot = next(b for b in BUTTON_REGISTERS if b.key == "reboot_inverter")
+    assert encode_button_press(0x0001, reboot) == 0x0081
+
+    clear_phases = next(b for b in BUTTON_REGISTERS if b.key == "clear_detected_phases")
+    assert encode_button_press(0xFFFF, clear_phases) == 0
+
+    clear_alarm = next(b for b in BUTTON_REGISTERS if b.key == "clear_parallel_alarm")
+    assert encode_button_press(0, clear_alarm) == 1
+
+
+def test_7day_schedule_registers_layout():
+    from luxmodbus import SCHEDULE_7DAY_TIME_REGISTERS, is_hold_data_sane
+
+    assert len(SCHEDULE_7DAY_TIME_REGISTERS) == 112
+    by_key = {r.key: r for r in SCHEDULE_7DAY_TIME_REGISTERS}
+    assert by_key["ac_charge_start_1_mon"].address == 502
+    assert by_key["ac_charge_end_1_mon"].address == 503
+    assert by_key["peak_shaving_end_2_sun"].address == 723
+    # Sanity check also covers 7-day schedule time addresses.
+    assert is_hold_data_sane({502: 25 | (0 << 8)}) is False
+
+
+def test_battery_voltage_class_scaling():
+    from luxmodbus import encode_value, find_hold, is_battery_voltage_register, scale_battery_voltage_bounds
+
+    float_v = find_hold("float_charge_voltage")
+    assert float_v is not None
+    assert is_battery_voltage_register(float_v) is True
+    assert scale_battery_voltage_bounds(50.0, 56.0, 48) == (50.0, 56.0)
+    assert scale_battery_voltage_bounds(50.0, 56.0, 24) == (25.0, 28.0)
+    assert scale_battery_voltage_bounds(50.0, 56.0, 12) == (12.5, 14.0)
+    # Encodes 26.5V for a 24V system using scaled bounds.
+    assert encode_value(float_v, 26.5, value_min=25.0, value_max=28.0) == 265
+
+    # Grid voltage register (max > 70V) is not a battery voltage register.
+    grid_v = find_hold("grid_volt_conn_low")
+    assert grid_v is not None
+    assert is_battery_voltage_register(grid_v) is False
