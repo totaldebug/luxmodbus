@@ -32,6 +32,7 @@ from enum import Enum
 __all__ = [
     "BATTERY_VOLTAGE_CLASSES",
     "BUTTON_REGISTERS",
+    "DECI_AMP_BMS_MODELS",
     "FAULT_CODES",
     "FLAG_REGISTERS",
     "HOLD_REGISTERS",
@@ -55,6 +56,7 @@ __all__ = [
     "SelectRegister",
     "TimeRegister",
     "ValueType",
+    "decode_battery_status",
     "decode_fault_codes",
     "decode_firmware_version",
     "decode_flags",
@@ -69,6 +71,8 @@ __all__ = [
     "decode_value",
     "decode_warning_codes",
     "encode_button_press",
+    "encode_byte_value",
+    "encode_inverter_time",
     "encode_time",
     "encode_value",
     "find_hold",
@@ -344,9 +348,53 @@ def encode_value(
     return raw
 
 
-def decode_inputs(raw: Mapping[int, int]) -> dict[str, float | int | str]:
-    """Decode every input register present in ``raw`` to a ``{key: value}`` map."""
-    return _decode_bank(INPUT_REGISTERS, raw)
+def encode_byte_value(
+    current: int,
+    defn: RegisterDef,
+    value: float,
+    *,
+    value_min: float | None = None,
+    value_max: float | None = None,
+) -> int:
+    """Encode a scaled value into one byte of ``current`` for a byte-packed hold register."""
+    if defn.byte is None:
+        raise ValueError(f"{defn.key!r} is not a byte-packed register")
+    effective_min = defn.value_min if value_min is None else value_min
+    effective_max = defn.value_max if value_max is None else value_max
+    if effective_min is not None and value < effective_min:
+        raise ValueError(f"{value} below minimum {effective_min} for {defn.key!r}")
+    if effective_max is not None and value > effective_max:
+        raise ValueError(f"{value} above maximum {effective_max} for {defn.key!r}")
+    raw = round(value / defn.scale)
+    if not 0 <= raw <= 0xFF:
+        raise ValueError(f"encoded byte value {raw} out of u8 range for {defn.key!r}")
+    word = current & 0xFFFF
+    if defn.byte is ByteSelect.LOW:
+        return (word & 0xFF00) | raw
+    return (word & 0x00FF) | (raw << 8)
+
+
+# Models whose BMS current limits (input registers 81-82) report deci-amps (0.1 A).
+# Older model families (AAAA/AAAB/BAAA/BAAB/CBAA/HAAA) report centi-amps (0.01 A).
+DECI_AMP_BMS_MODELS: frozenset[str] = frozenset({"FAAB", "EAAB", "ACAB", "CFAA", "CCAA", "CEAA"})
+_BMS_LIMIT_KEYS: frozenset[str] = frozenset({"bms_limit_charge", "bms_limit_discharge"})
+
+
+def decode_inputs(raw: Mapping[int, int], *, model_code: str | None = None) -> dict[str, float | int | str]:
+    """Decode every input register present in ``raw`` to a ``{key: value}`` map.
+
+    When ``model_code`` is provided and is not in :data:`DECI_AMP_BMS_MODELS`,
+    ``bms_limit_charge`` (input 81) and ``bms_limit_discharge`` (input 82) are
+    scaled by ``0.01`` A instead of ``0.1`` A.
+    """
+    out = _decode_bank(INPUT_REGISTERS, raw)
+    if model_code is not None and model_code not in DECI_AMP_BMS_MODELS:
+        for key in _BMS_LIMIT_KEYS:
+            defn = _INPUT_BY_KEY[key]
+            base = _raw_int(defn, raw)
+            if base is not None:
+                out[key] = round(base * 0.01, 3)
+    return out
 
 
 def decode_holds(raw: Mapping[int, int]) -> dict[str, float | int | str]:
@@ -433,6 +481,20 @@ STATUS_CODES: dict[int, str] = {
 def decode_status(value: int) -> str | None:
     """Return the operating-state label for a status register value, or None if unknown."""
     return STATUS_CODES.get(value)
+
+
+def decode_battery_status(raw: int) -> str:
+    """Decode input register 95 (``bms_bat_status_inv``) bitfield into a readable status.
+
+    Bit 0 indicates charge allowed, bit 1 indicates discharge allowed, and
+    bit 4 indicates a BMS force-charge request.
+    """
+    charge = "Allowed" if raw & 0x01 else "Forbidden"
+    discharge = "Allowed" if raw & 0x02 else "Forbidden"
+    label = f"Charge {charge}, Discharge {discharge}"
+    if raw & 0x10:
+        label += " (Force Charge Request)"
+    return label
 
 
 # Inverter model identifiers. The four-character code lives in hold registers
@@ -1767,7 +1829,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
     RegisterDef(
         "charge_priority_rate",
         74,
-        "Priority Charge Rate",
+        "Charge Priority Rate",
         RegisterBank.HOLD,
         Measurement.PERCENT,
         unit=PCT,
@@ -1778,7 +1840,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
     RegisterDef(
         "charge_priority_soc_limit",
         75,
-        "Priority Charge Level",
+        "Charge Priority Level",
         RegisterBank.HOLD,
         Measurement.PERCENT,
         unit=PCT,
@@ -1807,6 +1869,30 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         writable=True,
         value_min=0,
         value_max=100,
+    ),
+    RegisterDef(
+        "eps_voltage_target",
+        90,
+        "EPS Voltage Target",
+        RegisterBank.HOLD,
+        Measurement.VOLTAGE,
+        unit=V,
+        writable=True,
+        value_min=0,
+        value_max=277,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "eps_frequency_target",
+        91,
+        "EPS Frequency Target",
+        RegisterBank.HOLD,
+        Measurement.FREQUENCY,
+        unit=HZ,
+        writable=True,
+        value_min=50,
+        value_max=60,
+        enabled_default=False,
     ),
     RegisterDef(
         "charge_voltage",
@@ -1865,7 +1951,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         unit=PCT,
         writable=True,
         value_min=0,
-        value_max=150,  # spec nominal is 100, but live hardware reports 120
+        value_max=255,  # spec nominal is 100, live hardware reports up to 255
     ),
     RegisterDef(
         "discharge_cutoff_soc",
@@ -1876,14 +1962,38 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         unit=PCT,
         writable=True,
         value_min=0,  # spec nominal min is 10, but live hardware reports 5
-        value_max=90,
+        value_max=100,
+    ),
+    RegisterDef(
+        "ct_clamp_offset",
+        119,
+        "CT Clamp Offset Amount",
+        RegisterBank.HOLD,
+        Measurement.POWER,
+        type=ValueType.S16,
+        scale=0.1,
+        unit=W,
+        writable=True,
+        value_min=-199.0,
+        value_max=199.0,
+    ),
+    RegisterDef(
+        "off_grid_discharge_cutoff_soc",
+        125,
+        "Off-grid Discharge Cut-off SOC",
+        RegisterBank.HOLD,
+        Measurement.PERCENT,
+        unit=PCT,
+        writable=True,
+        value_min=0,
+        value_max=100,
     ),
     # --- Extended hold registers (spec Table 8) ------------------------------
     #
     # Battery / charge / discharge settings beyond the validated core, plus the
     # read-only firmware code. All ship default-off and bounded to the spec's
     # range; the regulatory grid-protection block (29-63), the 48-slot
-    # OptimalChg bit schedule (125-131) and LCD/meter/bootloader diagnostics are
+    # OptimalChg bit schedule (126-131) and LCD/meter/bootloader diagnostics are
     # deliberately not mapped (see docs/discovered-registers.md).
     #
     # Firmware/model code: FWCode0..3, two ASCII chars per register (7-8).
@@ -1944,8 +2054,45 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         scale=0.1,
         unit=V,
         writable=True,
-        value_min=40.0,
+        value_min=0.0,  # 0.0 = unset/BMS-managed on lithium setups
         value_max=59.0,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "equalization_voltage",
+        149,
+        "Equalization Voltage",
+        RegisterBank.HOLD,
+        Measurement.VOLTAGE,
+        scale=0.1,
+        unit=V,
+        writable=True,
+        value_min=0.0,  # 0.0 = disabled on lithium setups
+        value_max=59.0,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "equalization_period",
+        150,
+        "Equalization Period",
+        RegisterBank.HOLD,
+        Measurement.DURATION,
+        unit="d",
+        writable=True,
+        value_min=0,
+        value_max=365,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "equalization_time",
+        151,
+        "Equalization Time",
+        RegisterBank.HOLD,
+        Measurement.DURATION,
+        unit="h",
+        writable=True,
+        value_min=0,
+        value_max=24,
         enabled_default=False,
     ),
     RegisterDef(
@@ -1987,6 +2134,18 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         enabled_default=False,
     ),
     RegisterDef(
+        "ac_charge_end_soc",
+        161,
+        "AC Charge End SOC",
+        RegisterBank.HOLD,
+        Measurement.PERCENT,
+        unit=PCT,
+        writable=True,
+        value_min=0,
+        value_max=100,
+        enabled_default=False,
+    ),
+    RegisterDef(
         "bat_low_voltage",
         162,
         "Battery Low Voltage",
@@ -1995,7 +2154,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         scale=0.1,
         unit=V,
         writable=True,
-        value_min=40.0,
+        value_min=0.0,  # 0.0 = unset on lithium setups
         value_max=50.0,
         enabled_default=False,
     ),
@@ -2008,7 +2167,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         scale=0.1,
         unit=V,
         writable=True,
-        value_min=42.0,
+        value_min=0.0,  # 0.0 = unset on lithium setups
         value_max=52.0,
         enabled_default=False,
     ),
@@ -2032,7 +2191,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         Measurement.PERCENT,
         unit=PCT,
         writable=True,
-        value_min=20,
+        value_min=0,  # 0 = unset on lithium setups
         value_max=100,
         enabled_default=False,
     ),
@@ -2045,7 +2204,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         scale=0.1,
         unit=V,
         writable=True,
-        value_min=44.4,
+        value_min=0.0,  # 0.0 = unset on lithium setups
         value_max=51.4,
         enabled_default=False,
     ),
@@ -2087,6 +2246,46 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         enabled_default=False,
     ),
     RegisterDef(
+        "max_gen_input_power",
+        177,
+        "Max Generator Input Power",
+        RegisterBank.HOLD,
+        Measurement.POWER,
+        unit=W,
+        writable=True,
+        value_min=0,
+        value_max=65535,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "fan1_max_speed",
+        178,
+        "Fan 1 Max Speed",
+        RegisterBank.HOLD,
+        Measurement.PERCENT,
+        scale=0.5,
+        unit=PCT,
+        byte=ByteSelect.LOW,
+        writable=True,
+        value_min=0.0,
+        value_max=100.0,
+        enabled_default=False,
+    ),
+    RegisterDef(
+        "fan2_max_speed",
+        178,
+        "Fan 2 Max Speed",
+        RegisterBank.HOLD,
+        Measurement.PERCENT,
+        scale=0.5,
+        unit=PCT,
+        byte=ByteSelect.HIGH,
+        writable=True,
+        value_min=0.0,
+        value_max=100.0,
+        enabled_default=False,
+    ),
+    RegisterDef(
         "max_gen_charge_battery_current",
         198,
         "Max Generator Charge Current",
@@ -2095,7 +2294,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         unit=A,
         writable=True,
         value_min=0,
-        value_max=4000,
+        value_max=255,
         enabled_default=False,
     ),
     RegisterDef(
@@ -2132,7 +2331,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         Measurement.PERCENT,
         unit=PCT,
         writable=True,
-        value_min=10,
+        value_min=0,  # 0 = disabled/unset on live firmware
         value_max=101,
         enabled_default=False,
     ),
@@ -2145,7 +2344,7 @@ HOLD_REGISTERS: tuple[RegisterDef, ...] = (
         scale=0.1,
         unit=V,
         writable=True,
-        value_min=40.0,
+        value_min=0.0,  # 0.0 = disabled/unset on live firmware
         value_max=59.5,
         enabled_default=False,
     ),
@@ -2646,7 +2845,7 @@ FLAG_REGISTERS: tuple[FlagRegister, ...] = (
             FlagDef(8, "seamless_eps_switching", "Seamless EPS Switching"),
             FlagDef(9, "set_to_standby", "Normal / Standby"),
             FlagDef(10, "forced_discharge_enable", "Force Discharge Enable"),
-            FlagDef(11, "forced_charge_enable", "Force Charge Enable"),
+            FlagDef(11, "forced_charge_enable", "Charge Priority Enable"),
             FlagDef(12, "iso_enable", "ISO Enable"),
             FlagDef(13, "gfci_enable", "GFCI Enable"),
             FlagDef(14, "dci_enable", "DCI Enable"),
@@ -2669,6 +2868,12 @@ FLAG_REGISTERS: tuple[FlagRegister, ...] = (
             FlagDef(14, "green_mode_enable", "Green Mode Enable"),
             FlagDef(15, "eco_mode_enable", "Eco Mode Enable"),
         ),
+    ),
+    FlagRegister(
+        "function_en2",
+        179,
+        "Function Enable 2",
+        (FlagDef(7, "grid_peak_shaving_enable", "Grid Peak-Shaving Enable", enabled_default=False),),
     ),
 )
 
@@ -2698,6 +2903,13 @@ TIME_REGISTERS: tuple[TimeRegister, ...] = (
     TimeRegister("forced_discharge_end_2", 87, "Forced Discharge End 2", enabled_default=False),
     TimeRegister("forced_discharge_start_3", 88, "Forced Discharge Start 3", enabled_default=False),
     TimeRegister("forced_discharge_end_3", 89, "Forced Discharge End 3", enabled_default=False),
+    # AC First schedule windows (spec Table 8, default-off).
+    TimeRegister("ac_first_start", 152, "AC First Start", enabled_default=False),
+    TimeRegister("ac_first_end", 153, "AC First End", enabled_default=False),
+    TimeRegister("ac_first_start_2", 154, "AC First Start 2", enabled_default=False),
+    TimeRegister("ac_first_end_2", 155, "AC First End 2", enabled_default=False),
+    TimeRegister("ac_first_start_3", 156, "AC First Start 3", enabled_default=False),
+    TimeRegister("ac_first_end_3", 157, "AC First End 3", enabled_default=False),
     # Peak-shaving and generator schedule windows (spec Table 8, default-off).
     TimeRegister("peak_shaving_start", 209, "Peak Shaving Start", enabled_default=False),
     TimeRegister("peak_shaving_end", 210, "Peak Shaving End", enabled_default=False),
@@ -2736,6 +2948,22 @@ SELECT_REGISTERS: tuple[SelectRegister, ...] = (
             "According to SOC and Time",
         ),
         mask=0b1110,
+        enabled_default=False,
+    ),
+    SelectRegister(
+        "discharge_control_type",
+        120,
+        "Discharge Control",
+        ("Voltage", "SOC"),
+        mask=1 << 4,
+        enabled_default=False,
+    ),
+    SelectRegister(
+        "gen_charge_type",
+        120,
+        "Generator Charge Type",
+        ("Voltage", "SOC"),
+        mask=1 << 7,
         enabled_default=False,
     ),
     # Whole-register enums from spec Table 8 (default-off until confirmed per model).
@@ -2788,7 +3016,7 @@ def mapped_input_addresses() -> frozenset[int]:
 
 
 def mapped_hold_addresses() -> frozenset[int]:
-    """All hold addresses consumed by the map (scalar settings and flag registers).
+    """All hold addresses consumed by the map (scalar settings, flags, firmware, and clock).
 
     Discovery diffs observed hold addresses against this set.
     """
@@ -2797,7 +3025,9 @@ def mapped_hold_addresses() -> frozenset[int]:
     times = {t.address for t in TIME_REGISTERS} | {t.address for t in SCHEDULE_7DAY_TIME_REGISTERS}
     selects = {s.address for s in SELECT_REGISTERS}
     buttons = {b.address for b in BUTTON_REGISTERS}
-    return frozenset(scalar | flags | times | selects | buttons)
+    # Firmware version bytes (9-10) and inverter wall-clock registers (12-14).
+    special = {9, 10, 12, 13, 14}
+    return frozenset(scalar | flags | times | selects | buttons | special)
 
 
 # --- Fault / warning bitmasks, inverter clock, and button actions ------------
@@ -2894,8 +3124,20 @@ def decode_inverter_time(raw: Mapping[int, int]) -> datetime | None:
         return None
 
 
+def encode_inverter_time(dt: datetime) -> dict[int, int]:
+    """Encode ``dt`` into hold registers 12-14 (year/month, day/hour, minute/second)."""
+    year_offset = dt.year - 2000
+    if not 0 <= year_offset <= 0xFF:
+        raise ValueError(f"year {dt.year} out of supported range 2000..2255")
+    return {
+        12: ((dt.month & 0xFF) << 8) | (year_offset & 0xFF),
+        13: ((dt.hour & 0xFF) << 8) | (dt.day & 0xFF),
+        14: ((dt.second & 0xFF) << 8) | (dt.minute & 0xFF),
+    }
+
+
 BUTTON_REGISTERS: tuple[ButtonRegister, ...] = (
-    ButtonRegister("reboot_inverter", 11, "Reboot Inverter", bit=7, needs_current=True),
+    ButtonRegister("reboot_inverter", 11, "Reboot Inverter", bit=7, needs_current=True, enabled_default=False),
     ButtonRegister("clear_detected_phases", 113, "Clear Detected Phases", write_value=0, needs_current=False),
     ButtonRegister("clear_parallel_alarm", 114, "Clear Parallel Alarm", write_value=1, needs_current=False),
     ButtonRegister("reset_g100_lockout", 231, "Reset G100 Lockout", bit=0, needs_current=True),
