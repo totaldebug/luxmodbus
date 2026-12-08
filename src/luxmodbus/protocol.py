@@ -146,15 +146,16 @@ def _u16(buf: bytes, offset: int) -> int:
 # --- Inner data frame --------------------------------------------------------
 
 
-def _has_length_byte(protocol: int, device_function: int) -> bool:
+def _has_length_byte(protocol: int, device_function: int, action: int = 1) -> bool:
     """Whether the value field is preceded by a single length byte on the wire.
 
-    True for read responses (protocol 2/5). Writes and Modbus error responses
-    (high bit 0x80 set) carry no length byte: a single write has two raw value
-    bytes, a multiple write has its own register-count and byte-count fields,
-    and an exception carries a single exception code byte.
+    True for read responses (action != 0, protocol 2/5). Requests (action == 0),
+    writes, and Modbus error responses (high bit 0x80 set) carry no length byte:
+    a read request carries a 16-bit register count, a single write has two raw
+    value bytes, a multiple write has its own register-count and byte-count
+    fields, and an exception carries a single exception code byte.
     """
-    if device_function & _DEVICE_ERROR_FLAG:
+    if action == 0 or (device_function & _DEVICE_ERROR_FLAG):
         return False
     return protocol in (2, 5) and device_function not in (
         DeviceFunction.WRITE_SINGLE,
@@ -307,7 +308,7 @@ class DataFrame:
                 value=data[14:15],
                 has_length_byte=False,
             )
-        has_length = _has_length_byte(protocol, device_function)
+        has_length = _has_length_byte(protocol, device_function, action)
         if has_length:
             length = data[14]
             value = data[15 : 15 + length]
