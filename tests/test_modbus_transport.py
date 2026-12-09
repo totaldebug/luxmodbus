@@ -85,8 +85,8 @@ class MockModbusBackend:
             return struct.pack(">BHH", func, reg, val)
         if func == DeviceFunction.WRITE_MULTI:
             reg, count, byte_count = struct.unpack(">HHB", pdu[1:6])
-            words = struct.unpack(f">{count}H", pdu[6 : 6 + byte_count])
-            for idx, word in enumerate(words):
+            write_words = struct.unpack(f">{count}H", pdu[6 : 6 + byte_count])
+            for idx, word in enumerate(write_words):
                 self.hold_regs[reg + idx] = word
             return struct.pack(">BHH", func, reg, count)
         return bytes([func | 0x80, 1])

@@ -717,9 +717,7 @@ async def run_cli(
                 redact=redact,
             )
             output_text = (
-                format_markdown(payload)
-                if args.output_format == "markdown"
-                else json.dumps(payload, indent=2)
+                format_markdown(payload) if args.output_format == "markdown" else json.dumps(payload, indent=2)
             )
     finally:
         await transport.close()

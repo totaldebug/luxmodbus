@@ -164,9 +164,15 @@ async def test_probe_dongle_connection_refused() -> None:
 
 
 async def test_probe_dongle_timeout() -> None:
+    done = asyncio.Event()
+
     async def _silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Accept the connection and never send anything."""
-        await asyncio.sleep(5.0)
+        """Accept the connection and never send anything until the test finishes."""
+        try:
+            await done.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     server = await asyncio.start_server(_silent, "127.0.0.1", 0)
     port = int(server.sockets[0].getsockname()[1])
@@ -177,6 +183,7 @@ async def test_probe_dongle_timeout() -> None:
         assert "timed out" in result.error
         assert result.raw_hex is None
     finally:
+        done.set()
         server.close()
         await server.wait_closed()
 
