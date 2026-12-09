@@ -113,7 +113,7 @@ from luxmodbus.transport import (
     TransportNotConnectedError,
 )
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "BATTERY_BLOCK_SIZE",
