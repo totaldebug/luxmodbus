@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/totaldebug/luxmodbus/compare/0.3.1...0.4.0) (2026-12-09)
+
+
+### Features
+
+* Add Modbus exception decoding, BMS 5000+ batteries, buttons, 7-day schedules, and voltage scaling ([89cbff2](https://github.com/totaldebug/luxmodbus/commit/89cbff2a95771e324f5f314a7d50e8d919696d28))
+* Add Modbus exception decoding, BMS 5000+ batteries, buttons, 7-day schedules, and voltage scaling ([a96c276](https://github.com/totaldebug/luxmodbus/commit/a96c2766c578f47eff20e76eeffec3fda623b28c))
+* Add Modbus TCP/RTU transports, auto-detect probe, and luxmodbus-dump CLI ([daabbc8](https://github.com/totaldebug/luxmodbus/commit/daabbc88c13ee5205787d0bf32398c644fdbf45e))
+* Add Modbus TCP/RTU transports, auto-detect probe, and luxmodbus-dump CLI ([be03601](https://github.com/totaldebug/luxmodbus/commit/be03601ea8fca16c38105935f5a7b7a037f226c0))
+* Fix live audit bugs, add missing hold registers, clock encode, and model-aware BMS scaling ([27779e6](https://github.com/totaldebug/luxmodbus/commit/27779e6065550bfb27a452c5180f8ea123f1e357))
+
+
+### Bug Fixes
+
+* Resolve ruff formatting, mypy test typing, and Python 3.12 probe test hang ([ffa0094](https://github.com/totaldebug/luxmodbus/commit/ffa0094cda7e89ffa24fe558302acffc5cd788a3))
+
 ## [0.3.1](https://github.com/totaldebug/luxmodbus/compare/0.3.0...0.3.1) (2026-07-01)
 
 
