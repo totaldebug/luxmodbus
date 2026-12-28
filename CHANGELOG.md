@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/totaldebug/luxmodbus/compare/0.4.0...0.4.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* Detect and ignore mirrored hold data in extended input banks ([e8eb7a4](https://github.com/totaldebug/luxmodbus/commit/e8eb7a457c80ec78e6b80974c8302dfc53b973aa))
+* Detect and ignore mirrored hold data in extended input banks ([a93bbd0](https://github.com/totaldebug/luxmodbus/commit/a93bbd0602cbe4cee2218a5e3f3a3b1c50fa0b81))
+
 ## [0.4.0](https://github.com/totaldebug/luxmodbus/compare/0.3.1...0.4.0) (2026-12-09)
 
 
