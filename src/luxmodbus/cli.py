@@ -371,7 +371,7 @@ def build_dump_payload(
             "battery": {str(k): v for k, v in sorted(battery_regs.items())},
         },
         "decoded": {
-            "input": decode_inputs(input_regs, model_code=model_code),
+            "input": decode_inputs(input_regs, model_code=model_code, holds=hold_regs),
             "hold": decode_holds(hold_regs),
             "battery": decode_battery_blocks(battery_regs),
         },
