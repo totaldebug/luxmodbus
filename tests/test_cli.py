@@ -145,6 +145,31 @@ def test_build_dump_payload_no_redact_preserves_values() -> None:
     assert "BAT001SERIAL" in payload["decoded"]["battery"]
 
 
+def test_build_dump_payload_omits_mirrored_input_bank_200_from_decoded() -> None:
+    in_regs, hold_regs, bat_regs = _sample_banks()
+    mirrored = {addr: 0 for addr in range(200, 240)}
+    mirrored.update({220: 50, 221: 90, 222: 500, 223: 540})
+    in_regs.update(mirrored)
+    hold_regs.update(mirrored)
+
+    payload = build_dump_payload(
+        mode="client",
+        host="192.168.1.50",
+        dongle_serial="BA12345678",
+        inverter_serial="1234567890",
+        input_regs=in_regs,
+        hold_regs=hold_regs,
+        battery_regs=bat_regs,
+        redact=False,
+    )
+    # Decoded output drops mirrored hold settings so they don't appear as pv4-pv6.
+    assert "pv4_power" not in payload["decoded"]["input"]
+    assert "pv5_power" not in payload["decoded"]["input"]
+    assert "pv6_power" not in payload["decoded"]["input"]
+    # Raw diagnostic dump preserves the raw registers for troubleshooting.
+    assert payload["registers"]["input"]["220"] == 50
+
+
 def test_redact_dump_multiple_batteries_uses_distinct_keys() -> None:
     payload = {
         "host": "10.0.0.5",

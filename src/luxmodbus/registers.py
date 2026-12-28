@@ -33,10 +33,13 @@ __all__ = [
     "BATTERY_VOLTAGE_CLASSES",
     "BUTTON_REGISTERS",
     "DECI_AMP_BMS_MODELS",
+    "EXTENDED_INPUT_BANK_START",
     "FAULT_CODES",
     "FLAG_REGISTERS",
     "HOLD_REGISTERS",
+    "INPUT_BANK_SIZE",
     "INPUT_REGISTERS",
+    "MIRRORED_INPUT_BANK_200_MODELS",
     "MODEL_NAMES",
     "REFERENCE_BATTERY_VOLTAGE_CLASS",
     "SCHEDULE_7DAY_HOLD_END",
@@ -79,11 +82,13 @@ __all__ = [
     "find_input",
     "is_battery_voltage_register",
     "is_hold_data_sane",
+    "is_input_bank_mirrored",
     "mapped_hold_addresses",
     "mapped_input_addresses",
     "scale_battery_voltage_bounds",
     "set_flag",
     "set_select",
+    "strip_mirrored_input_banks",
 ]
 
 
@@ -379,14 +384,98 @@ def encode_byte_value(
 DECI_AMP_BMS_MODELS: frozenset[str] = frozenset({"FAAB", "EAAB", "ACAB", "CFAA", "CCAA", "CEAA"})
 _BMS_LIMIT_KEYS: frozenset[str] = frozenset({"bms_limit_charge", "bms_limit_discharge"})
 
+# Input register bank size and start address for extended telemetry (200-239).
+INPUT_BANK_SIZE = 40
+EXTENDED_INPUT_BANK_START = 200
 
-def decode_inputs(raw: Mapping[int, int], *, model_code: str | None = None) -> dict[str, float | int | str]:
+# Models where reading input bank 200-239 returns a copy of hold bank 200-239
+# instead of extended PV4-PV6 telemetry (confirmed on LXP-LB-EU 7K / EAAB-1010).
+MIRRORED_INPUT_BANK_200_MODELS: frozenset[str] = frozenset({"EAAB"})
+
+
+def is_input_bank_mirrored(
+    inputs: Mapping[int, int],
+    holds: Mapping[int, int],
+    *,
+    start: int = EXTENDED_INPUT_BANK_START,
+    count: int = INPUT_BANK_SIZE,
+) -> bool:
+    """Return True if ``inputs[start : start + count]`` mirrors ``holds`` with non-zero data.
+
+    Some inverter firmwares (e.g. LXP-LB-EU 7K / EAAB-1010) respond to reads of
+    unimplemented extended input banks (such as 200-239) by returning an exact
+    copy of the corresponding hold bank. Requiring all ``count`` addresses to
+    be present in both maps, to match exactly, and to contain at least one
+    non-zero register avoids false positives on all-zero or partially read banks.
+    """
+    if count <= 0:
+        return False
+    has_nonzero = False
+    for addr in range(start, start + count):
+        in_val = inputs.get(addr)
+        if in_val is None:
+            return False
+        hold_val = holds.get(addr)
+        if hold_val is None or in_val != hold_val:
+            return False
+        if in_val != 0:
+            has_nonzero = True
+    return has_nonzero
+
+
+def strip_mirrored_input_banks(
+    inputs: Mapping[int, int],
+    holds: Mapping[int, int] | None = None,
+    *,
+    model_code: str | None = None,
+    min_start: int = EXTENDED_INPUT_BANK_START,
+    bank_size: int = INPUT_BANK_SIZE,
+) -> dict[int, int]:
+    """Return a copy of ``inputs`` with mirrored extended input banks removed.
+
+    Drops input bank 200-239 whenever ``model_code`` is in
+    :data:`MIRRORED_INPUT_BANK_200_MODELS`, and when ``holds`` is provided,
+    drops any ``bank_size``-aligned bank at or above ``min_start`` that fails
+    :func:`is_input_bank_mirrored`.
+    """
+    if bank_size <= 0:
+        raise ValueError("bank_size must be positive")
+
+    mirrored_starts: set[int] = set()
+    if model_code is not None and model_code in MIRRORED_INPUT_BANK_200_MODELS:
+        mirrored_starts.add(EXTENDED_INPUT_BANK_START)
+
+    if holds:
+        candidate_starts = {(addr // bank_size) * bank_size for addr in inputs if addr >= min_start}
+        for start in candidate_starts:
+            if start not in mirrored_starts and is_input_bank_mirrored(inputs, holds, start=start, count=bank_size):
+                mirrored_starts.add(start)
+
+    if not mirrored_starts:
+        return dict(inputs)
+
+    return {addr: val for addr, val in inputs.items() if (addr // bank_size) * bank_size not in mirrored_starts}
+
+
+def decode_inputs(
+    raw: Mapping[int, int],
+    *,
+    model_code: str | None = None,
+    holds: Mapping[int, int] | None = None,
+) -> dict[str, float | int | str]:
     """Decode every input register present in ``raw`` to a ``{key: value}`` map.
 
     When ``model_code`` is provided and is not in :data:`DECI_AMP_BMS_MODELS`,
     ``bms_limit_charge`` (input 81) and ``bms_limit_discharge`` (input 82) are
     scaled by ``0.01`` A instead of ``0.1`` A.
+
+    Extended input banks that mirror hold registers (either by known
+    ``model_code`` in :data:`MIRRORED_INPUT_BANK_200_MODELS` or detected
+    against ``holds`` via :func:`is_input_bank_mirrored`) are omitted so hold
+    settings are not decoded as live telemetry.
     """
+    if (model_code is not None and model_code in MIRRORED_INPUT_BANK_200_MODELS) or holds is not None:
+        raw = strip_mirrored_input_banks(raw, holds, model_code=model_code)
     out = _decode_bank(INPUT_REGISTERS, raw)
     if model_code is not None and model_code not in DECI_AMP_BMS_MODELS:
         for key in _BMS_LIMIT_KEYS:

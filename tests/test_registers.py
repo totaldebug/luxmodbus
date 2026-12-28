@@ -778,3 +778,109 @@ def test_new_hold_registers_and_bounds():
     # Reboot button disabled by default for safety
     reboot = next(b for b in BUTTON_REGISTERS if b.key == "reboot_inverter")
     assert reboot.enabled_default is False
+
+
+# --- Mirrored extended input bank (issue #21) --------------------------------
+
+
+def _mirrored_eaab_bank_200() -> dict[int, int]:
+    """Return a 40-register 200-239 bank matching the live EAAB-1010 capture."""
+    bank = {addr: 0 for addr in range(200, 240)}
+    bank.update({218: 50, 219: 520, 220: 50, 221: 90, 222: 500, 223: 540, 224: 11})
+    return bank
+
+
+def test_is_input_bank_mirrored_detects_exact_nonzero_copy():
+    from luxmodbus import is_input_bank_mirrored
+
+    bank = _mirrored_eaab_bank_200()
+    assert is_input_bank_mirrored(bank, bank) is True
+
+
+def test_is_input_bank_mirrored_rejects_all_zero_partial_or_differing():
+    from luxmodbus import is_input_bank_mirrored
+
+    # All zeroes in both banks is not proof of mirroring.
+    zeros = {addr: 0 for addr in range(200, 240)}
+    assert is_input_bank_mirrored(zeros, zeros) is False
+
+    # A single differing register rules out mirroring.
+    bank = _mirrored_eaab_bank_200()
+    modified = dict(bank)
+    modified[220] = 51
+    assert is_input_bank_mirrored(modified, bank) is False
+
+    # Missing register in either map rules out mirroring.
+    incomplete = {addr: val for addr, val in bank.items() if addr != 239}
+    assert is_input_bank_mirrored(incomplete, bank) is False
+    assert is_input_bank_mirrored(bank, incomplete) is False
+
+    # Non-positive count is always False.
+    assert is_input_bank_mirrored(bank, bank, count=0) is False
+
+
+def test_decode_inputs_gates_mirrored_bank_200_for_eaab():
+    # Live LXP-LB-EU 7K (EAAB-1010) case: pv1=42W, pv2=42W, mirrored hold bank 200-239.
+    raw = {7: 42, 8: 42, 28: 17, 29: 13, **_mirrored_eaab_bank_200()}
+
+    # Without model_code or holds, pv4-pv6 are decoded as before.
+    unfiltered = decode_inputs(raw)
+    assert unfiltered["pv4_power"] == 50
+    assert unfiltered["pv5_power"] == 90
+    assert unfiltered["pv6_power"] == 500
+
+    # With model_code="EAAB", bank 200-239 is stripped even without holds.
+    filtered = decode_inputs(raw, model_code="EAAB")
+    assert filtered["pv1_power"] == 42
+    assert filtered["pv2_power"] == 42
+    assert filtered["pv1_energy_today"] == 1.7
+    assert filtered["pv2_energy_today"] == 1.3
+    for key in (
+        "pv4_voltage",
+        "pv5_voltage",
+        "pv6_voltage",
+        "pv4_power",
+        "pv5_power",
+        "pv6_power",
+        "pv4_energy_today",
+        "pv4_energy_total",
+        "smart_load_power",
+    ):
+        assert key not in filtered
+
+
+def test_decode_inputs_detects_mirrored_bank_via_holds_for_unknown_model():
+    bank_200 = _mirrored_eaab_bank_200()
+    raw_inputs = {7: 42, 8: 42, **bank_200}
+    raw_holds = dict(bank_200)
+
+    # Unknown model code still drops bank 200-239 when it mirrors holds.
+    decoded = decode_inputs(raw_inputs, model_code="ZZZZ", holds=raw_holds)
+    assert decoded["pv1_power"] == 42
+    assert decoded["pv2_power"] == 42
+    assert "pv4_power" not in decoded
+    assert "pv5_power" not in decoded
+    assert "pv6_power" not in decoded
+    assert "pv4_energy_today" not in decoded
+
+    # If a real 6-MPPT inverter has differing values in bank 200-239, keep them.
+    real_inputs = dict(raw_inputs)
+    real_inputs[220] = 350
+    kept = decode_inputs(real_inputs, model_code="ZZZZ", holds=raw_holds)
+    assert kept["pv4_power"] == 350
+
+
+def test_strip_mirrored_input_banks_preserves_banks_below_200():
+    from luxmodbus import strip_mirrored_input_banks
+
+    bank_160 = {addr: 100 + addr for addr in range(160, 200)}
+    bank_200 = _mirrored_eaab_bank_200()
+    raw_inputs = {**bank_160, **bank_200}
+    raw_holds = {**bank_160, **bank_200}
+
+    cleaned = strip_mirrored_input_banks(raw_inputs, raw_holds)
+    assert all(addr in cleaned for addr in range(160, 200))
+    assert all(addr not in cleaned for addr in range(200, 240))
+
+    with pytest.raises(ValueError, match="bank_size"):
+        strip_mirrored_input_banks(raw_inputs, raw_holds, bank_size=0)
